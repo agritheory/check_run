@@ -21,6 +21,9 @@ pip install --upgrade pip
 pip install frappe-bench
 
 if [ "$DB" = "mariadb" ]; then
+	# MariaDB 11+ client on Ubuntu requires TLS by default; the CI service container has none.
+	printf '%s\n' '[client]' 'skip-ssl = true' > ~/.my.cnf
+	chmod 600 ~/.my.cnf
 	mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
 	mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
 	mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "CREATE DATABASE IF NOT EXISTS test_site"

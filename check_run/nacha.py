@@ -3,7 +3,7 @@
 
 """Build NACHA ACH files.
 
-Records are 94 characters. Files are padded with nines to the blocking factor.
+Records are 94 ASCII characters. Files are padded with nines to the blocking factor.
 Amounts are integer cents.
 """
 
@@ -11,20 +11,36 @@ from __future__ import annotations
 
 import datetime
 import math
+import unicodedata
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 
 RECORD_SIZE = 94
-CREDIT_TRANSACTION_CODES = frozenset({22, 23, 24, 32, 33, 34, 52})
-DEBIT_TRANSACTION_CODES = frozenset({27, 28, 29, 37, 38, 39, 53})
+CREDIT_TRANSACTION_CODES = frozenset({22, 23, 24, 32, 33, 34, 42, 43, 52, 53})
+DEBIT_TRANSACTION_CODES = frozenset({27, 28, 29, 37, 38, 39, 47, 48, 55, 56})
+ROUTING_WEIGHTS = (3, 7, 1, 3, 7, 1, 3, 7)
+
+
+def cents(amount: float | int | str | Decimal) -> int:
+	"""Convert a currency amount to integer cents, rounding half up."""
+	return int((Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def ascii_text(value: object) -> str:
+	# Accented letters lose their accent; other non-ASCII and control characters are dropped or blanked.
+	decomposed = unicodedata.normalize("NFKD", "" if value is None else str(value))
+	rendered = decomposed.encode("ascii", "ignore").decode("ascii")
+	return "".join(character if character.isprintable() else " " for character in rendered)
 
 
 def text(value: object, width: int, align: str = "<") -> str:
-	rendered = "" if value is None else str(value)
-	return f"{rendered[:width]:{align}{width}}"
+	return f"{ascii_text(value)[:width]:{align}{width}}"
 
 
-def number(value: int, width: int) -> str:
+def number(value: int | str, width: int) -> str:
 	rendered = str(value)
+	if isinstance(value, bool) or not rendered.isdigit():
+		raise ValueError(f"{value!r} is not a non-negative whole number")
 	if len(rendered) > width:
 		raise ValueError(f"{rendered} does not fit in {width} digits")
 	return rendered.zfill(width)
@@ -34,13 +50,18 @@ def last_ten_digits(total: int) -> str:
 	return f"{total % 10_000_000_000:010d}"
 
 
-def routing_total(entries: list[ACHEntry]) -> int:
-	total = 0
-	for entry in entries:
-		prefix = (entry.receiving_dfi_identification or "")[:8]
-		if prefix:
-			total += int(prefix)
-	return total
+def routing_check_digit(routing: str) -> int:
+	weighted = sum(int(digit) * weight for digit, weight in zip(routing[:8], ROUTING_WEIGHTS))
+	return (10 - (weighted % 10)) % 10
+
+
+def is_valid_routing_number(routing: str | None) -> bool:
+	"""Accept an 8-digit routing number, or a 9-digit one whose last digit is its check digit."""
+	if not routing or not routing.isdigit():
+		return False
+	if len(routing) == 8:
+		return True
+	return len(routing) == 9 and int(routing[8]) == routing_check_digit(routing)
 
 
 @dataclass
@@ -56,18 +77,22 @@ class ACHEntry:
 
 	@property
 	def check_digit(self) -> int:
-		"""ABA check digit. A 9-digit routing number already includes it; an 8-digit number does not."""
-		routing = self.receiving_dfi_identification or ""
-		if len(routing) >= 9 and routing[8].isdigit():
-			return int(routing[8])
-		if len(routing) < 8 or not routing[:8].isdigit():
-			return 0
-		weights = (3, 7, 1, 3, 7, 1, 3, 7)
-		weighted = sum(int(digit) * weight for digit, weight in zip(routing[:8], weights, strict=True))
-		return (10 - (weighted % 10)) % 10
+		if not is_valid_routing_number(self.receiving_dfi_identification):
+			raise ValueError(f"{self.receiving_dfi_identification!r} is not a valid routing number")
+		return routing_check_digit(self.receiving_dfi_identification)
+
+	@property
+	def is_credit(self) -> bool:
+		return self.transaction_code in CREDIT_TRANSACTION_CODES
+
+	@property
+	def is_debit(self) -> bool:
+		return self.transaction_code in DEBIT_TRANSACTION_CODES
 
 	def __str__(self) -> str:
 		# Record 6, without the 15-digit trace number the batch appends.
+		if not (self.is_credit or self.is_debit):
+			raise ValueError(f"{self.transaction_code!r} is not a supported transaction code")
 		return (
 			"6"
 			+ number(self.transaction_code, 2)
@@ -81,13 +106,10 @@ class ACHEntry:
 			+ text(self.addenda_record_indicator, 1)
 		)
 
-	def __call__(self) -> str:
-		return str(self)
-
 
 @dataclass
 class ACHBatch:
-	service_class_code: int = 200
+	service_class_code: int | str = 200
 	company_name: str = ""
 	company_discretionary_data: str = ""
 	company_id: str = ""
@@ -102,24 +124,21 @@ class ACHBatch:
 
 	@property
 	def total_credit(self) -> int:
-		return sum(
-			entry.amount for entry in self.entries if entry.transaction_code in CREDIT_TRANSACTION_CODES
-		)
+		return sum(entry.amount for entry in self.entries if entry.is_credit)
 
 	@property
 	def total_debit(self) -> int:
-		return sum(
-			entry.amount for entry in self.entries if entry.transaction_code in DEBIT_TRANSACTION_CODES
-		)
+		return sum(entry.amount for entry in self.entries if entry.is_debit)
 
 	@property
 	def entry_hash(self) -> str:
-		return last_ten_digits(routing_total(self.entries))
+		return last_ten_digits(
+			sum(int(entry.receiving_dfi_identification[:8]) for entry in self.entries)
+		)
 
-	def trace_number(self, entry: ACHEntry) -> str:
+	def trace_number(self, sequence: int) -> str:
 		# Positions 1-8 are the originator's routing number. 9-15 increment within the batch.
-		sequence = self.entries.index(entry) + 1
-		return text(self.originating_dfi_id, 8) + f"{sequence:07d}"
+		return text(self.originating_dfi_id, 8) + number(sequence, 7)
 
 	@property
 	def header(self) -> str:
@@ -127,9 +146,8 @@ class ACHBatch:
 		descriptive_date = self.company_descriptive_date
 		if not descriptive_date:
 			descriptive_date = "000000"
-		elif hasattr(descriptive_date, "strftime"):
+		elif isinstance(descriptive_date, datetime.date):
 			descriptive_date = descriptive_date.strftime("%y%m%d")
-		settlement_date = self.settlement_date or "   "
 		return (
 			"5"
 			+ number(self.service_class_code, 3)
@@ -140,7 +158,7 @@ class ACHBatch:
 			+ text(self.company_entry_description, 10)
 			+ text(descriptive_date, 6)
 			+ self.effective_entry_date.strftime("%y%m%d")
-			+ text(settlement_date, 3)
+			+ text(self.settlement_date, 3)
 			+ text(self.originator_status_code, 1)
 			+ text(self.originating_dfi_id, 8)
 		)
@@ -161,19 +179,18 @@ class ACHBatch:
 			+ text(self.originating_dfi_id, 8)
 		)
 
-	def records(self, batch_number: int | str = 1) -> list[str]:
-		sequence = f"{batch_number:0>7}"
+	def records(self, batch_number: int = 1) -> list[str]:
+		if not self.entries:
+			raise ValueError("A batch must have at least one entry")
+		sequence = number(batch_number, 7)
 		lines = [f"{self.header}{sequence}"]
-		for entry in self.entries:
-			lines.append(f"{entry}{self.trace_number(entry)}")
+		for index, entry in enumerate(self.entries, start=1):
+			lines.append(f"{entry}{self.trace_number(index)}")
 		lines.append(f"{self.control}{sequence}")
 		return lines
 
 	def __str__(self) -> str:
-		return self()
-
-	def __call__(self, batch_number: int | str = 1) -> str:
-		return "\n".join(self.records(batch_number)) + "\n"
+		return "\n".join(self.records())
 
 
 @dataclass
@@ -196,17 +213,15 @@ class NACHAFile:
 		return RECORD_SIZE
 
 	@property
-	def block_size(self) -> int:
-		return self.blocking_factor or 10
-
-	@property
 	def record_count(self) -> int:
 		# File header, file control, and each batch's header and control, plus the entries.
-		return sum(len(batch.entries) for batch in self.batches) + (len(self.batches) * 2) + 2
+		return self.entry_addenda_count + (len(self.batches) * 2) + 2
 
 	@property
 	def block_count(self) -> int:
-		return math.ceil(self.record_count / self.block_size)
+		if self.blocking_factor < 1:
+			raise ValueError(f"Blocking factor must be at least 1, not {self.blocking_factor}")
+		return math.ceil(self.record_count / self.blocking_factor)
 
 	@property
 	def entry_addenda_count(self) -> int:
@@ -257,21 +272,16 @@ class NACHAFile:
 			+ text("", 39)
 		)
 
-	def batch_number(self, batch: ACHBatch) -> str:
-		return f"{self.batches.index(batch) + 1:07d}"
-
 	def __str__(self) -> str:
-		return self()
-
-	def __call__(self) -> str:
+		if not self.batches:
+			raise ValueError("A NACHA file must have at least one batch")
 		lines = [self.header]
-		for batch in self.batches:
-			lines.extend(batch.records(self.batch_number(batch)))
+		for batch_number, batch in enumerate(self.batches, start=1):
+			lines.extend(batch.records(batch_number))
 		lines.append(self.control)
-		remainder = len(lines) % self.block_size
-		if remainder:
-			lines.extend(["9" * self.record_size] * (self.block_size - remainder))
+		filler = (self.block_count * self.blocking_factor) - len(lines)
+		lines.extend(["9" * self.record_size] * filler)
 		for line in lines:
-			if len(line) != self.record_size:
-				raise ValueError(f"NACHA record is {len(line)} characters, expected {self.record_size}")
+			if len(line) != self.record_size or not line.isascii():
+				raise ValueError(f"NACHA record is not {self.record_size} ASCII characters: {line!r}")
 		return "\n".join(lines)

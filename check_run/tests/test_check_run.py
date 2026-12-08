@@ -137,7 +137,7 @@ def test_return_excluded_in_check_run(cr):
 @pytest.mark.order(14)
 def test_return_included_in_check_run_error(cr):
 	# Test for ValidationError when Check Run includes only a return transaction
-	_transactions = get_entries(cr).get("transactions")
+	original_transactions = get_entries(cr).get("transactions")
 	settings = get_check_run_settings(cr)
 	assert settings.allow_stand_alone_debit_notes == "No"
 	settings.allow_stand_alone_debit_notes = "Yes"
@@ -145,7 +145,7 @@ def test_return_included_in_check_run_error(cr):
 	cr.posting_date = cr.end_date = datetime.date(year, 12, 30)
 	cr.transactions = ""
 	transactions = get_entries(cr).get("transactions")
-	assert transactions != _transactions
+	assert transactions != original_transactions
 	for row in transactions:
 		if row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0:
 			row["pay"] = True
@@ -625,12 +625,12 @@ def test_get_entries_accepts_json_string(cr):
 
 @pytest.mark.order(28)
 def test_not_outstanding_or_cancelled_excludes_paid_tax_row():
-	_, transactions = tax_payable_check_run_entries()
+	transactions = tax_payable_check_run_entries()[1]
 	tax_row_entry = next(t for t in transactions if t.get("doctype") == "Sales Invoice")
 	tax_row_name = tax_row_entry["name"]
 	process_tax_payable_check_run_for_rows([tax_row_name])
 
-	_, refreshed = tax_payable_check_run_entries()
+	refreshed = tax_payable_check_run_entries()[1]
 	assert not any(t.get("name") == tax_row_name for t in refreshed)
 
 	cr_name = check_for_draft_check_run(
@@ -787,7 +787,7 @@ def test_build_and_download_nacha_file(cr):
 	cr.reload()
 	settings = get_check_run_settings(cr)
 	nacha = cr.build_nacha_file(settings)
-	nacha_content = nacha()
+	nacha_content = str(nacha)
 	assert isinstance(nacha_content, str)
 	assert len(nacha_content) > 0
 
@@ -795,3 +795,72 @@ def test_build_and_download_nacha_file(cr):
 	assert frappe.local.response.type == "download"
 	assert frappe.local.response.filecontent
 	assert len(frappe.local.response.filecontent) > 0
+
+
+def nacha_check_run():
+	return _dict(
+		name="NACHA Test Check Run",
+		company="Chelsea Fruit Co",
+		bank_account="Primary Checking - Local Bank",
+		pay_to_account="2110 - Accounts Payable - CFC",
+		posting_date=frappe.utils.getdate(),
+	)
+
+
+def electronic_payment(paid_amount):
+	return _dict(
+		party_type="Supplier",
+		party="Exceptional Grid",
+		party_name="Exceptional Grid",
+		paid_amount=paid_amount,
+	)
+
+
+def test_nacha_amounts_round_to_the_nearest_cent():
+	doc = nacha_check_run()
+	settings = get_check_run_settings(doc)
+	payments = [electronic_payment(amount) for amount in (1.15, 1.15, 0.29, 4.35)]
+	nacha = build_nacha_file_from_payment_entries(doc, payments, settings)
+	assert [entry.amount for entry in nacha.batches[0].entries] == [115, 115, 29, 435]
+	assert nacha.total_credit == 694
+	entry_lines = [line for line in str(nacha).split("\n") if line.startswith("6")]
+	assert [line[29:39] for line in entry_lines] == [
+		"0000000115",
+		"0000000115",
+		"0000000029",
+		"0000000435",
+	]
+	assert len({line[-15:] for line in entry_lines}) == 4
+
+
+def test_nacha_requires_electronic_payments():
+	doc = nacha_check_run()
+	settings = get_check_run_settings(doc)
+	with pytest.raises(frappe.ValidationError, match="No electronic payments"):
+		build_nacha_file_from_payment_entries(doc, [], settings)
+
+
+def test_nacha_rejects_an_invalid_party_routing_number():
+	doc = nacha_check_run()
+	settings = get_check_run_settings(doc)
+	party_bank = frappe.db.get_value("Supplier", "Exceptional Grid", "bank")
+	original_aba = frappe.db.get_value("Bank", party_bank, "aba_number")
+	frappe.db.set_value("Bank", party_bank, "aba_number", "072000910")
+	try:
+		with pytest.raises(
+			frappe.ValidationError,
+			match="Supplier Bank Routing Number 072000910 for Exceptional Grid is not a valid routing number",
+		):
+			build_nacha_file_from_payment_entries(doc, [electronic_payment(10)], settings)
+	finally:
+		frappe.db.set_value("Bank", party_bank, "aba_number", original_aba)
+
+
+def test_nacha_reports_a_missing_party_bank_instead_of_crashing():
+	doc = nacha_check_run()
+	settings = get_check_run_settings(doc)
+	payment = electronic_payment(10)
+	payment.party = "Mare Digitalis"
+	payment.party_name = "Mare Digitalis"
+	with pytest.raises(frappe.ValidationError, match="Supplier Bank missing for Mare Digitalis"):
+		build_nacha_file_from_payment_entries(doc, [payment], settings)

@@ -27,7 +27,7 @@ from check_run.check_run.doctype.check_run_settings.check_run_settings import (
 	CheckRunSettings,
 	create,
 )
-from check_run.nacha import ACHBatch, ACHEntry, NACHAFile
+from check_run.nacha import ACHBatch, ACHEntry, NACHAFile, cents, is_valid_routing_number
 
 
 class CheckRun(Document):
@@ -1021,7 +1021,7 @@ def download_nacha(docname: str) -> None:
 	if settings.custom_post_processing_hook:
 		ach_file = frappe.call(settings.custom_post_processing_hook, doc, settings, ach_file)
 	else:
-		ach_file = ach_file()
+		ach_file = str(ach_file)
 	ach_file = StringIO(ach_file)
 	ach_file.seek(0)
 	file_ext = settings.ach_file_extension if settings and settings.ach_file_extension else "ach"
@@ -1059,10 +1059,20 @@ def build_nacha_file_from_payment_entries(
 		company_ach_id = frappe.db.get_value("Bank Account", doc.bank_account, "company_ach_id")
 	if company_bank and not company_bank_aba_number:
 		exceptions.append(f"Company Bank ABA Number missing for {doc.bank_account}")
+	elif company_bank and not is_valid_routing_number(company_bank_aba_number):
+		exceptions.append(
+			f"Company Bank ABA Number {company_bank_aba_number} is not a valid routing number"
+		)
 	if company_bank and not company_bank_account_no:
 		exceptions.append(f"Company Bank Account Number missing for {doc.bank_account}")
 	if company_bank and not company_ach_id:
 		exceptions.append(f"Company Bank ACH ID missing for {doc.bank_account}")
+	if not settings.ach_service_class_code:
+		exceptions.append(f"ACH Service Class Code missing in Check Run Settings {settings.name}")
+	if not settings.ach_standard_class_code:
+		exceptions.append(f"ACH Standard Class Code missing in Check Run Settings {settings.name}")
+	if not payment_entries:
+		exceptions.append(f"No electronic payments in {doc.name}")
 	for pe in payment_entries:
 		party_bank_account = get_decrypted_password(
 			pe.party_type, pe.party, fieldname="bank_account", raise_exception=False
@@ -1070,17 +1080,22 @@ def build_nacha_file_from_payment_entries(
 		if not party_bank_account:
 			exceptions.append(f"{pe.party_type} Bank Account missing for {pe.party_name}")
 		party_bank = frappe.db.get_value(pe.party_type, pe.party, "bank")
+		party_bank_routing_number = ""
 		if not party_bank:
 			exceptions.append(f"{pe.party_type} Bank missing for {pe.party_name}")
 		if party_bank:
-			party_bank_routing_number = frappe.db.get_value("Bank", party_bank, "aba_number")
+			party_bank_routing_number = frappe.db.get_value("Bank", party_bank, "aba_number") or ""
 			if not party_bank_routing_number:
 				exceptions.append(f"{pe.party_type} Bank Routing Number missing for {pe.party_name}")
+			elif not is_valid_routing_number(party_bank_routing_number):
+				exceptions.append(
+					f"{pe.party_type} Bank Routing Number {party_bank_routing_number} for {pe.party_name} is not a valid routing number"
+				)
 		ach_entry = ACHEntry(
 			transaction_code=22,  # checking account
 			receiving_dfi_identification=party_bank_routing_number,
 			dfi_account_number=party_bank_account,
-			amount=int(pe.paid_amount * 100),
+			amount=cents(flt(pe.paid_amount)),
 			individual_id_number="",
 			individual_name=pe.party_name,
 			discretionary_data="",

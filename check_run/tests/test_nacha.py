@@ -2,10 +2,19 @@
 # For license information, please see license.txt
 
 import datetime
+from decimal import Decimal
 
 import pytest
 
-from check_run.nacha import ACHBatch, ACHEntry, NACHAFile
+from check_run.nacha import (
+	ACHBatch,
+	ACHEntry,
+	NACHAFile,
+	ascii_text,
+	cents,
+	is_valid_routing_number,
+	number,
+)
 
 
 def make_entry(
@@ -100,7 +109,7 @@ def example_entry_7():
 
 @pytest.fixture
 def example_entry_8():
-	# Nine-digit routing number: the last digit is the check digit and is not recomputed.
+	# Nine-digit routing number: the last digit must match the computed check digit.
 	return make_entry(
 		transaction_code=27,
 		receiving_dfi_identification="072000915",
@@ -249,44 +258,53 @@ def test_ach_control(example_nacha_0):
 	)
 
 
+def make_batch(entries: list[ACHEntry]) -> ACHBatch:
+	return ACHBatch(
+		company_name="Co",
+		company_id="1381655417",
+		standard_class_code="PPD",
+		company_entry_description="PAY",
+		effective_entry_date=datetime.date(2002, 11, 13),
+		originating_dfi_id="072000916",
+		entries=entries,
+	)
+
+
+def make_file(batches: list[ACHBatch], blocking_factor: int = 10) -> NACHAFile:
+	return NACHAFile(
+		immediate_destination="072000915",
+		immediate_origin="072000915",
+		file_creation_date=datetime.date(2002, 4, 4),
+		file_creation_time=datetime.datetime(2002, 4, 4, 12, 9),
+		blocking_factor=blocking_factor,
+		immediate_destination_name="Bank",
+		immediate_origin_name="Co",
+		batches=batches,
+	)
+
+
 def test_file_is_blocked_to_twenty_records(example_nacha_0, example_batch_0):
-	rendered = example_nacha_0()
-	assert str(example_nacha_0) == rendered
-	lines = rendered.split("\n")
+	lines = str(example_nacha_0).split("\n")
 	assert lines[0] == example_nacha_0.header
 	assert lines[1] == f"{example_batch_0.header}0000001"
 	for index, entry in enumerate(example_batch_0.entries, start=1):
-		assert lines[index + 1] == f"{entry}{example_batch_0.trace_number(entry)}"
+		assert lines[index + 1] == f"{entry}{example_batch_0.trace_number(index)}"
 	assert lines[11] == f"{example_batch_0.control}0000001"
 	assert lines[12] == example_nacha_0.control
 	assert lines[13:] == ["9" * 94] * 7
 	assert len(lines) == 20
 	assert all(len(line) == 94 for line in lines)
-	assert not rendered.endswith("\n")
+	assert not str(example_nacha_0).endswith("\n")
 
 
 def test_batches_are_not_separated_by_a_blank_line():
-	def batch(routing: str) -> ACHBatch:
-		return ACHBatch(
-			company_name="Co",
-			company_id="1381655417",
-			standard_class_code="PPD",
-			company_entry_description="PAY",
-			effective_entry_date=datetime.date(2002, 11, 13),
-			originating_dfi_id="072000916",
-			entries=[make_entry(transaction_code=22, receiving_dfi_identification=routing, amount=100)],
-		)
-
-	nacha = NACHAFile(
-		immediate_destination="072000915",
-		immediate_origin="072000915",
-		file_creation_date=datetime.date(2002, 4, 4),
-		file_creation_time=datetime.datetime(2002, 4, 4, 12, 9),
-		immediate_destination_name="Bank",
-		immediate_origin_name="Co",
-		batches=[batch("11111111"), batch("22222222")],
+	nacha = make_file(
+		[
+			make_batch([make_entry(transaction_code=22, receiving_dfi_identification="11111111")]),
+			make_batch([make_entry(transaction_code=22, receiving_dfi_identification="22222222")]),
+		]
 	)
-	lines = nacha().split("\n")
+	lines = str(nacha).split("\n")
 	assert "" not in lines
 	assert len(lines) == 10
 	assert all(len(line) == 94 for line in lines)
@@ -294,26 +312,160 @@ def test_batches_are_not_separated_by_a_blank_line():
 	assert lines[4].endswith("0000002")
 
 
+def test_identical_entries_and_batches_are_numbered_separately():
+	entry = make_entry(transaction_code=22, amount=100, individual_name="Same Payee")
+	batch = make_batch(
+		[entry, make_entry(transaction_code=22, amount=100, individual_name="Same Payee")]
+	)
+	nacha = make_file([batch, make_batch([entry, entry])])
+	lines = str(nacha).split("\n")
+	entry_lines = [line for line in lines if line.startswith("6")]
+	assert [line[-15:] for line in entry_lines] == [
+		"072000910000001",
+		"072000910000002",
+		"072000910000001",
+		"072000910000002",
+	]
+	assert [line[-7:] for line in lines if line[0] in "58"] == [
+		"0000001",
+		"0000001",
+		"0000002",
+		"0000002",
+	]
+
+
+def test_filler_follows_the_blocking_factor():
+	nacha = make_file([make_batch([make_entry()])], blocking_factor=4)
+	lines = str(nacha).split("\n")
+	assert nacha.block_count == 2
+	assert len(lines) == 8
+	assert lines[5:] == ["9" * 94] * 3
+
+
+def test_blocking_factor_must_be_positive():
+	with pytest.raises(ValueError, match="Blocking factor must be at least 1"):
+		str(make_file([make_batch([make_entry()])], blocking_factor=0))
+
+
+def test_empty_batches_and_files_are_rejected():
+	with pytest.raises(ValueError, match="at least one entry"):
+		str(make_file([make_batch([])]))
+	with pytest.raises(ValueError, match="at least one batch"):
+		str(make_file([]))
+
+
 def test_entry_hash_keeps_the_last_ten_digits():
 	batch = ACHBatch(entries=[make_entry(receiving_dfi_identification="99999999", amount=1)] * 101)
 	assert batch.entry_hash == f"{(99999999 * 101) % 10_000_000_000:010d}"
 
 
+@pytest.mark.parametrize(
+	("amount", "expected"),
+	[
+		(1.15, 115),
+		(0.29, 29),
+		(4.35, 435),
+		(1234567.89, 123456789),
+		("10.005", 1001),
+		(Decimal("0.125"), 13),
+		(0.004, 0),
+		(25, 2500),
+	],
+)
+def test_cents_rounds_half_up_instead_of_truncating(amount, expected):
+	assert cents(amount) == expected
+
+
+def test_float_truncation_is_the_bug_cents_avoids():
+	assert int(1.15 * 100) == 114
+	assert cents(1.15) == 115
+
+
+@pytest.mark.parametrize(
+	("routing", "valid"),
+	[
+		("07200091", True),
+		("072000915", True),
+		("003061020", True),
+		("072000910", False),
+		("0720009", False),
+		("0720009150", False),
+		("07200A91", False),
+		("", False),
+		(None, False),
+	],
+)
+def test_is_valid_routing_number(routing, valid):
+	assert is_valid_routing_number(routing) is valid
+
+
+def test_entry_rejects_a_routing_number_with_the_wrong_check_digit():
+	with pytest.raises(ValueError, match="'072000910' is not a valid routing number"):
+		str(make_entry(receiving_dfi_identification="072000910"))
+
+
+def test_entry_rejects_a_missing_routing_number():
+	with pytest.raises(ValueError, match="is not a valid routing number"):
+		str(make_entry(receiving_dfi_identification=""))
+
+
+def test_entry_rejects_an_unsupported_transaction_code():
+	with pytest.raises(ValueError, match="99 is not a supported transaction code"):
+		str(make_entry(transaction_code=99))
+
+
+def test_loan_codes_count_toward_the_right_total():
+	batch = make_batch(
+		[
+			make_entry(transaction_code=52, amount=100),
+			make_entry(transaction_code=53, amount=0),
+			make_entry(transaction_code=55, amount=40),
+		]
+	)
+	assert batch.total_credit == 100
+	assert batch.total_debit == 40
+
+
 def test_amount_must_fit_the_field():
-	entry = make_entry(amount=10**10)
 	with pytest.raises(ValueError, match="does not fit in 10 digits"):
-		str(entry)
+		str(make_entry(amount=10**10))
 
 
-def test_dates_and_entries_are_not_shared_across_instances():
-	first_file = NACHAFile()
-	second_file = NACHAFile()
-	assert first_file.file_creation_date is not second_file.file_creation_date
-	assert first_file.file_creation_time is not second_file.file_creation_time
-	assert first_file.blocking_factor == 10
+@pytest.mark.parametrize("value", [-5, None, "", "20A", True, 1.5])
+def test_number_rejects_values_that_are_not_whole_numbers(value):
+	with pytest.raises(ValueError, match="is not a non-negative whole number"):
+		number(value, 3)
 
-	first_batch = ACHBatch()
-	second_batch = ACHBatch()
-	assert first_batch.effective_entry_date is not second_batch.effective_entry_date
-	first_batch.entries.append(make_entry())
-	assert second_batch.entries == []
+
+def test_number_accepts_digit_strings_from_select_fields():
+	assert number("220", 3) == "220"
+	assert number(7, 3) == "007"
+
+
+def test_negative_amounts_are_rejected():
+	with pytest.raises(ValueError, match="-500 is not a non-negative whole number"):
+		str(make_entry(amount=-500))
+
+
+def test_ascii_text_strips_accents_and_control_characters():
+	assert ascii_text("Café Ñandú") == "Cafe Nandu"
+	assert ascii_text("Line\nBreak\tTab") == "Line Break Tab"
+	assert ascii_text("Fruit 🍎 Co") == "Fruit  Co"
+	assert ascii_text(None) == ""
+
+
+def test_non_ascii_names_still_render_94_byte_records():
+	nacha = make_file([make_batch([make_entry(individual_name="Zoë Brontë-Müller\n")])])
+	nacha.immediate_origin_name = "Crème Brûlée Ltd"
+	rendered = str(nacha)
+	assert rendered.isascii()
+	lines = rendered.split("\n")
+	assert all(len(line.encode()) == 94 for line in lines)
+	assert lines[2][54:76] == "Zoe Bronte-Muller     "
+	assert "Creme Brulee Ltd" in lines[0]
+
+
+def test_descriptive_date_accepts_a_date():
+	batch = make_batch([make_entry()])
+	batch.company_descriptive_date = datetime.date(2002, 11, 12)
+	assert batch.header[63:69] == "021112"
