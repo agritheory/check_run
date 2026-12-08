@@ -153,7 +153,11 @@ def test_return_included_in_check_run_error(cr):
 	cr.flags.in_test = True
 	cr.save()
 
-	with pytest.raises(frappe.exceptions.ValidationError, match=f"Difference Amount must be zero"):
+	# v16 validates paid/received amounts on save; older ERPNext failed on submit with difference amount.
+	with pytest.raises(
+		frappe.exceptions.ValidationError,
+		match=r"(Difference Amount must be zero|Paid Amount must be greater than zero)",
+	):
 		cr.process_check_run()
 
 

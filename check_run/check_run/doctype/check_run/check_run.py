@@ -3,11 +3,11 @@
 import datetime
 import json
 import timeit
-from io import StringIO
+from io import BytesIO, StringIO
 from itertools import groupby, zip_longest
+from typing import cast
 
 import frappe
-from atnacha import ACHBatch, ACHEntry, NACHAFile
 from erpnext.accounts.doctype.payment_entry.payment_entry import PaymentEntry
 from erpnext.accounts.utils import get_balance_on
 from frappe.contacts.doctype.address.address import get_default_address
@@ -20,7 +20,6 @@ from frappe.query_builder.functions import Coalesce, NullIf, Sum
 from frappe.utils.data import add_months, flt, get_datetime, get_last_day, getdate, now, nowdate
 from frappe.utils.file_manager import remove_all, save_file
 from frappe.utils.password import get_decrypted_password
-from frappe.utils.print_format import read_multi_pdf
 from frappe.utils.xlsxutils import make_xlsx
 from pypdf import PdfWriter
 
@@ -28,6 +27,7 @@ from check_run.check_run.doctype.check_run_settings.check_run_settings import (
 	CheckRunSettings,
 	create,
 )
+from check_run.nacha import ACHBatch, ACHEntry, NACHAFile
 
 
 class CheckRun(Document):
@@ -168,8 +168,12 @@ class CheckRun(Document):
 	def filter_transactions(self) -> None:
 		if not self.get("transactions"):
 			return
-		_t = json.loads(self.get("transactions"))
-		transactions = [value for k, value in _t.items()] if isinstance(_t, dict) else _t
+		parsed_transactions = json.loads(self.get("transactions"))
+		transactions = (
+			[value for k, value in parsed_transactions.items()]
+			if isinstance(parsed_transactions, dict)
+			else parsed_transactions
+		)
 		for t in transactions:
 			if self.not_outstanding_or_cancelled(t):
 				transactions.remove(t)
@@ -257,19 +261,19 @@ class CheckRun(Document):
 			self.initial_check_number = ""  # type: ignore
 			self.final_check_number = ""
 		frappe.enqueue_doc(
-			self.doctype, self.name, "_process_check_run", save=True, queue="short", timeout=3600, now=True
+			self.doctype, self.name, "execute_check_run", save=True, queue="short", timeout=3600, now=True
 		)
 
-	def _process_check_run(self, save: bool = False) -> None:
+	def execute_check_run(self, save: bool = False) -> None:
 		frappe.defaults.set_global_default("check_run_submitting", self.name)
 		frappe.db.sql("SAVEPOINT process_check_run")  # sql:ignore
 		try:
-			__transactions = self.transactions
-			_transactions = json.loads(__transactions or "[]")
+			raw_transactions = self.transactions
+			built_transactions = json.loads(raw_transactions or "[]")
 			transactions = sorted(
-				(frappe._dict(item) for item in _transactions if item.get("pay")), key=lambda x: x.party
+				(frappe._dict(item) for item in built_transactions if item.get("pay")), key=lambda x: x.party
 			)
-			_transactions = self.create_payment_entries(transactions)
+			built_transactions = self.create_payment_entries(transactions)
 		except Exception as e:
 			try:
 				frappe.db.rollback(save_point="process_check_run")
@@ -279,14 +283,14 @@ class CheckRun(Document):
 			raise e
 
 		frappe.defaults.clear_default("check_run_submitting")
-		self.transactions = json.dumps(_transactions)
+		self.transactions = json.dumps(built_transactions)
 		self.set_status("Submitted")
 		self.save()
 		self.submit()
 		self.create_and_attach_positive_pay()
 		frappe.db.sql("RELEASE SAVEPOINT process_check_run")  # sql:ignore
 
-	def build_nacha_file(self, settings: CheckRunSettings) -> str:
+	def build_nacha_file(self, settings: CheckRunSettings) -> NACHAFile:
 		electronic_mop = frappe.get_all(
 			"Mode of Payment", {"type": "Electronic", "enabled": 1}, "name", pluck="name"
 		)
@@ -333,7 +337,7 @@ class CheckRun(Document):
 		if settings and settings.number_of_invoices_per_voucher:
 			split = settings.number_of_invoices_per_voucher
 		check_count = 0
-		_transactions = []
+		built_transactions = []
 		gl_account = frappe.get_value("Bank Account", self.bank_account, "account")
 		key_lookup = lambda x: x.party  # noqa: E731
 		if settings and settings.split_by_address:
@@ -349,25 +353,25 @@ class CheckRun(Document):
 		idx = 0
 		total = len(transactions)
 
-		for party, __group in groupby(transactions, key=key_lookup):
+		for party, party_group in groupby(transactions, key=key_lookup):
 			idx += 1
 			start = timeit.default_timer()
 
-			_group = list(__group)
-			if _group[0].party_type == "Supplier":
+			grouped_rows = list(party_group)
+			if grouped_rows[0].party_type == "Supplier":
 				supplier_split = frappe.db.get_value("Supplier", party, "number_of_invoices_per_check_voucher")
 				split = supplier_split if supplier_split else split
 
-			if frappe.db.get_value("Mode of Payment", _group[0].mode_of_payment, "type") == "Bank":
-				groups = list(zip_longest(*[iter(_group)] * split))
+			if frappe.db.get_value("Mode of Payment", grouped_rows[0].mode_of_payment, "type") == "Bank":
+				groups = list(zip_longest(*[iter(grouped_rows)] * split))
 			else:
-				groups = [_group]  # type: ignore
+				groups = [grouped_rows]  # type: ignore
 
 			if not groups:
 				continue
 
 			for group in groups:
-				_references = []
+				paid_references = []
 				if group[0].doctype == "Purchase Invoice":
 					party = frappe.db.get_value("Purchase Invoice", group[0].name, "supplier")
 				elif group[0].doctype == "Expense Claim":
@@ -395,13 +399,13 @@ class CheckRun(Document):
 				pe.party = party
 				pe.check_run = self.name
 				total_amount = 0
-				if frappe.db.get_value("Mode of Payment", _group[0].mode_of_payment, "type") == "Bank":
+				if frappe.db.get_value("Mode of Payment", grouped_rows[0].mode_of_payment, "type") == "Bank":
 					pe.reference_no = int(self.initial_check_number) + check_count
 					check_count += 1
 					self.final_check_number = str(pe.reference_no)
 				else:
 					pe.reference_no = frappe._(
-						f"via {_group[0].mode_of_payment} {self.get_formatted('posting_date')}"
+						f"via {grouped_rows[0].mode_of_payment} {self.get_formatted('posting_date')}"
 					)
 
 				total_discount_amount = 0.0
@@ -447,7 +451,7 @@ class CheckRun(Document):
 					)
 					total_amount += reference.amount
 					reference.check_number = pe.reference_no
-					_references.append(reference)
+					paid_references.append(reference)
 				pe.received_amount = total_amount - total_discount_amount
 				pe.base_received_amount = total_amount - total_discount_amount
 				pe.paid_amount = total_amount - total_discount_amount
@@ -474,9 +478,9 @@ class CheckRun(Document):
 					frappe.log_error(title=f"{self.name} Check Run Error", message=e)
 					frappe.publish_realtime("reload", "{}", doctype=self.doctype, docname=self.name)
 					raise e
-				for reference in _references:
+				for reference in paid_references:
 					reference.payment_entry = pe.name
-					_transactions.append(reference)
+					built_transactions.append(reference)
 
 				processing_time = timeit.default_timer() - start
 				eta = self.get_eta(idx, len(transactions), processing_time)
@@ -490,7 +494,7 @@ class CheckRun(Document):
 					},
 					user=frappe.session.user,
 				)
-		return _transactions
+		return built_transactions
 
 	@frappe.whitelist()
 	def increment_print_count(self, reprint_check_number: int | None = None) -> None:
@@ -521,14 +525,14 @@ class CheckRun(Document):
 		output = PdfWriter()
 		transactions = json.loads(self.transactions or "[]")
 		check_increment = 0
-		_transactions = []
+		built_transactions = []
 		idx = 0
 		total = len(transactions)
 
-		for pe, _group in groupby(transactions, key=lambda x: x.get("payment_entry")):
+		for pe, grouped_rows in groupby(transactions, key=lambda x: x.get("payment_entry")):
 			idx += 1
 			start = timeit.default_timer()
-			group = list(_group)
+			group = list(grouped_rows)
 			mode_of_payment, docstatus = frappe.db.get_value(
 				"Payment Entry", pe, ["mode_of_payment", "docstatus"]
 			) or (None, None)
@@ -547,11 +551,11 @@ class CheckRun(Document):
 					)
 					for ref in group:
 						ref["check_number"] = self.initial_check_number + check_increment
-						_transactions.append(ref)
+						built_transactions.append(ref)
 				check_increment += 1
 			elif docstatus == 1:
 				for ref in group:
-					_transactions.append(ref)
+					built_transactions.append(ref)
 
 			processing_time = timeit.default_timer() - start
 			eta = self.get_eta(idx, len(transactions), processing_time)
@@ -566,17 +570,26 @@ class CheckRun(Document):
 				user=frappe.session.user,
 			)
 
-		if _transactions and reprint_check_number:
-			self.db_set("transactions", json.dumps(_transactions))
+		if built_transactions and reprint_check_number:
+			self.db_set("transactions", json.dumps(built_transactions))
 		self.db_set("initial_check_number", self.initial_check_number)
 		self.db_set("final_check_number", self.initial_check_number + (check_increment - 1))
 		self.db_set("status", "Ready to Print")
 		self.db_set("print_count", self.print_count)
 		frappe.db.set_value("Bank Account", self.bank_account, "check_number", self.final_check_number)
+		pdf_buffer = BytesIO()
+		output.write(pdf_buffer)
 		save_file(
-			f"{self.name}.pdf", read_multi_pdf(output), "Check Run", self.name, "Home/Check Run", False, 0
+			f"{self.name}.pdf",
+			pdf_buffer.getvalue(),
+			"Check Run",
+			self.name,
+			"Home/Check Run",
+			False,
+			0,
 		)
-		frappe.db.commit()
+		# The browser reloads on this event. Commit first so that request sees the PDF and status.
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		frappe.publish_realtime("reload", "{}", doctype=self.doctype, docname=self.name)
 
 	def create_and_attach_positive_pay(self):
@@ -703,20 +716,24 @@ def confirm_print(docname: str) -> None:
 	return
 
 
+def as_check_run(doc: CheckRun | str | dict) -> CheckRun:
+	if isinstance(doc, CheckRun):
+		return doc
+	payload = json.loads(doc) if isinstance(doc, str) else doc
+	return cast(CheckRun, frappe._dict(payload))
+
+
 @frappe.whitelist()
 @frappe.read_only()
-def get_entries(doc: CheckRun | str | dict) -> dict:
-	if isinstance(doc, str):
-		doc = frappe._dict(json.loads(doc))  # type: ignore
-	elif isinstance(doc, dict):
-		doc = frappe._dict(doc)  # type: ignore
+def get_entries(source: CheckRun | str | dict) -> dict:
+	doc: CheckRun = as_check_run(source)
 	if isinstance(doc.end_date, str):
 		doc.end_date = getdate(doc.end_date)  # type: ignore
 		doc.posting_date = getdate(doc.posting_date)  # type: ignore
 	modes_of_payment = [""] + frappe.get_all("Mode of Payment", order_by="name", pluck="name")
-	db_doc = None
+	db_doc: CheckRun | None = None
 	if frappe.db.exists("Check Run", doc.name):
-		db_doc = frappe.get_doc("Check Run", doc.name)
+		db_doc = cast(CheckRun, frappe.get_doc("Check Run", doc.name))
 		if not doc.modified or get_datetime(doc.modified) < db_doc.modified:
 			doc = db_doc
 		if doc.end_date == db_doc.end_date and db_doc.transactions:  # type: ignore
@@ -969,10 +986,7 @@ def get_entries(doc: CheckRun | str | dict) -> dict:
 
 	outstanding_transaction = []
 	if not isinstance(doc, CheckRun):
-		if db_doc:
-			doc = db_doc
-		else:
-			doc = frappe.get_doc("Check Run")
+		doc = db_doc or cast(CheckRun, frappe.get_doc("Check Run"))
 	for row in transactions:
 		if not doc.not_outstanding_or_cancelled(row):  # type: ignore
 			outstanding_transaction.append(row)
@@ -983,10 +997,7 @@ def get_entries(doc: CheckRun | str | dict) -> dict:
 @frappe.whitelist()
 @frappe.read_only()
 def get_balance(doc: CheckRun | str | dict) -> str:
-	if isinstance(doc, str):
-		doc = frappe._dict(json.loads(doc))
-	elif isinstance(doc, dict):
-		doc = frappe._dict(doc)
+	doc = as_check_run(doc)
 	if not doc.bank_account or not doc.posting_date:
 		return ""
 	gl_account = frappe.get_value("Bank Account", doc.bank_account, "account")
@@ -1026,7 +1037,8 @@ def download_nacha(docname: str) -> None:
 	comment.content = f"{frappe.session.user} created a NACHA file on {now()}"
 	comment.flags.ignore_permissions = True
 	comment.save()
-	frappe.db.commit()
+	# This method is opened with a GET, which Frappe rolls back at the end of the request.
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	if doc.ach_file_generated:
 		frappe.db.set_value("Check Run", doc.name, "ach_file_generated", 1)
 
