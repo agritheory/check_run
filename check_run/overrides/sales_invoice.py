@@ -30,7 +30,7 @@ def is_tax_payable_account(company, account):
 class CheckRunSalesInvoice(SalesInvoice):
 	def validate(self):
 		"""
-		HASH: 8aadbcb93693c58a2db8ed7c950e7e4e7c61a29b
+		HASH: 72e03fda9c1ac5c893fc64ec6279850f079e46fa
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: validate

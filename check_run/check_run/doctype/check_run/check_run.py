@@ -725,8 +725,8 @@ def as_check_run(doc: CheckRun | str | dict) -> CheckRun:
 
 @frappe.whitelist()
 @frappe.read_only()
-def get_entries(source: CheckRun | str | dict) -> dict:
-	doc: CheckRun = as_check_run(source)
+def get_entries(doc: CheckRun | str | dict) -> dict:
+	doc = as_check_run(doc)
 	if isinstance(doc.end_date, str):
 		doc.end_date = getdate(doc.end_date)  # type: ignore
 		doc.posting_date = getdate(doc.posting_date)  # type: ignore
