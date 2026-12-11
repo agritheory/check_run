@@ -6,8 +6,6 @@ frappe.query_reports['Payables Attachments'] = {
 	filters: [],
 }
 
-frappe.ui.addFilePreviewWrapper()
-
 function pdf_preview(file_url) {
 	window.open(file_url, '_blank')
 }
