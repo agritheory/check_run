@@ -17,7 +17,7 @@ required_apps = ["erpnext", "hrms"]
 # ------------------
 
 # include js, css files in header of desk.html
-app_include_css = ["/assets/check_run/js/style.css", "/assets/check_run/css/file_preview.css"]
+app_include_css = ["/assets/check_run/js/style.css"]
 app_include_js = [
 	"check_run.bundle.js",
 	# "/assets/check_run/dist/js/check_run.js",
@@ -71,7 +71,7 @@ doctype_js = {
 
 # before_install = "check_run.install.before_install"
 after_install = "check_run.install.after_install"
-# after_migrate = "check_run.customize.load_customizations"
+after_migrate = "check_run.install.ensure_supplier_custom_fields"
 
 # Uninstallation
 # ------------

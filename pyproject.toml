@@ -58,9 +58,6 @@ skip_empty = true
 omit = [ "*/boot.py", "*/customize.py", "*/hooks.py", "*/install.py", "*/patches/*", "*/test_*.py", "*/tests/*",]
 exclude_also = [ "def __repr__", "if self.debug:", "if settings.DEBUG", "raise AssertionError", "raise NotImplementedError", "if 0:", "if __name__ == .__main__.:", "if TYPE_CHECKING:", "class .*\\bProtocol\\):", "@(abc\\.)?abstractmethod", "# begin: auto-generated types", "from typing import TYPE_CHECKING",]
 
-[tool.poetry.dependencies.atnacha]
-git = "https://github.com/AgriTheory/atnacha.git"
-
 [tool.semantic_release.branches.version-16]
 match = "version-16"
 

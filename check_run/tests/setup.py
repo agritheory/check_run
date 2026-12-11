@@ -70,6 +70,7 @@ def create_test_data():
 	create_company_address(settings)
 	create_previous_fiscal_year(settings)
 	create_bank_and_bank_account(settings)
+	create_ap_check_run_settings(settings)
 	create_payment_terms_templates(settings)
 	create_suppliers(settings)
 	create_items(settings)
@@ -209,6 +210,28 @@ def setup_accounts():
 	update_account_number("1110 - Cash - CFC", "Petty Cash", account_number="1110")
 	update_account_number("Primary Checking - CFC", "Primary Checking", account_number="1201")
 	create_sales_tax_payable_account()
+
+
+def create_ap_check_run_settings(settings):
+	from check_run.check_run.doctype.check_run_settings.check_run_settings import (
+		default_payment_discount_account,
+	)
+
+	bank_account = "Primary Checking - Local Bank"
+	pay_to_account = "2110 - Accounts Payable - CFC"
+	crs_name = frappe.db.get_value(
+		"Check Run Settings",
+		{"bank_account": bank_account, "pay_to_account": pay_to_account},
+	)
+	if crs_name:
+		crs = frappe.get_doc("Check Run Settings", crs_name)
+	else:
+		crs = frappe.new_doc("Check Run Settings")
+		crs.company = settings.company
+		crs.bank_account = bank_account
+		crs.pay_to_account = pay_to_account
+	crs.payment_discount_account = default_payment_discount_account(settings.company)
+	crs.save()
 
 
 def create_tax_payable_check_run_settings(settings):
@@ -657,14 +680,15 @@ def create_invoices(settings):
 			"qty": 1,
 		},
 	)
-	pi.on_hold = 1
-	pi.release_date = settings.day + datetime.timedelta(days=60)
-	pi.hold_comment = "Testing for on hold invoices"
-	pi.validate_release_date = types.MethodType(
-		validate_release_date, pi
-	)  # allow date to be backdated for testing
 	pi.save()
 	pi.submit()
+	pi.validate_release_date = types.MethodType(
+		validate_release_date, pi
+	)  # allow release_date relative to fixture posting date
+	pi.block_invoice(
+		hold_comment="Testing for on hold invoices",
+		release_date=settings.day + datetime.timedelta(days=60),
+	)
 
 	spi = frappe.get_value(
 		"Purchase Invoice",
@@ -849,7 +873,27 @@ def config_expense_claim(settings):
 	pta.save()
 
 
+def ensure_expense_approver_role():
+	"""HRMS update_approver_role saves User on each Employee with expense_approver set."""
+	if frappe.db.exists(
+		"Has Role",
+		{"parent": "Administrator", "parenttype": "User", "role": "Expense Approver"},
+	):
+		return
+	frappe.get_doc(
+		{
+			"doctype": "Has Role",
+			"parent": "Administrator",
+			"parenttype": "User",
+			"parentfield": "roles",
+			"role": "Expense Approver",
+		}
+	).insert(ignore_permissions=True)
+	frappe.clear_cache(doctype="User")
+
+
 def create_employees(settings):
+	ensure_expense_approver_role()
 	for employee_number, employee in enumerate(employees, start=10):
 		emp = frappe.new_doc("Employee")
 		emp.first_name = employee[0].split(" ")[0]
@@ -863,11 +907,17 @@ def create_employees(settings):
 		emp.mode_of_payment = "Check" if employee_number % 3 == 0 else "ACH/EFT"
 		emp.mode_of_payment = "Cash" if employee_number == 10 else emp.mode_of_payment
 		emp.mode_of_payment = None if employee_number % 4 == 0 else emp.mode_of_payment
-		emp.expense_approver = "Administrator"
 		if emp.mode_of_payment == "ACH/EFT":
 			emp.bank = "Local Bank"
 			emp.bank_account = f"{employee_number}12345"
 		emp.save()
+		frappe.db.set_value(
+			"Employee",
+			emp.name,
+			"expense_approver",
+			"Administrator",
+			update_modified=False,
+		)
 
 
 def create_expense_claim(settings):

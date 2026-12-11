@@ -177,6 +177,55 @@ def add_workflow_for_voided_check():
 		workflow.insert()
 
 
+def ensure_supplier_custom_fields():
+	# Supplier's standard link filter is JSON. Syncing a customization file revalidates that
+	# field, and Postgres has already decoded the JSON, so the fixture cannot be applied.
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields(
+		{
+			"Supplier": [
+				{
+					"fieldname": "supplier_default_mode_of_payment",
+					"fieldtype": "Link",
+					"insert_after": "payment_terms",
+					"label": "Supplier Default Mode of Payment",
+					"options": "Mode of Payment",
+					"module": "Check Run",
+					"is_system_generated": 0,
+				},
+				{
+					"fieldname": "number_of_invoices_per_check_voucher",
+					"fieldtype": "Int",
+					"insert_after": "supplier_default_mode_of_payment",
+					"label": "Number of Invoices Per Check Voucher",
+					"module": "Check Run",
+					"is_system_generated": 0,
+				},
+				{
+					"fieldname": "bank",
+					"fieldtype": "Link",
+					"insert_after": "cb_21",
+					"label": "Bank",
+					"options": "Bank",
+					"module": "Check Run",
+					"is_system_generated": 0,
+				},
+				{
+					"fieldname": "bank_account",
+					"fieldtype": "Password",
+					"insert_after": "release_date",
+					"label": "Bank Account",
+					"description": '<a id="bank-account">Show Bank Account Number</a>',
+					"module": "Check Run",
+					"is_system_generated": 0,
+				},
+			]
+		},
+		ignore_validate=True,
+	)
+
+
 def after_install():
 	if not frappe.db.exists("File", "Home/Check Run"):
 		try:
@@ -187,3 +236,4 @@ def after_install():
 			pass
 
 	add_workflow_for_voided_check()
+	ensure_supplier_custom_fields()
