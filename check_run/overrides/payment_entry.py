@@ -35,6 +35,51 @@ from frappe.utils.data import getdate
 
 
 class CheckRunPaymentEntry(PaymentEntry):
+	def validate_party_details(self):
+		"""
+		HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
+		REPO: https://github.com/frappe/erpnext/
+		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
+		METHOD: validate_party_details
+		"""
+		if not self.is_tax_remittance():
+			return super().validate_party_details()
+
+		# Tax authorities are Suppliers, but the liability account is Tax, not Payable.
+		# Keep ERPNext's party checks and validate the account against each tax row below.
+		account = self.party_account
+		try:
+			self.party_account = None
+			super().validate_party_details()
+		finally:
+			self.party_account = account
+
+	def is_tax_remittance(self):
+		return bool(
+			self.payment_type == "Pay"
+			and self.party_type == "Supplier"
+			and self.party
+			and self.paid_to
+			and self.party_account == self.paid_to
+			and self.references
+			and all(
+				row.reference_doctype == "Sales Taxes and Charges"
+				and row.reference_name
+				and row.allocated_amount
+				for row in self.references
+			)
+			and frappe.get_cached_value("Account", self.paid_to, "account_type") == "Tax"
+			and frappe.db.exists(
+				"Check Run Settings",
+				{
+					"company": self.company,
+					"bank_account": self.bank_account,
+					"pay_to_account": self.paid_to,
+					"include_tax_payable": 1,
+				},
+			)
+		)
+
 	def make_gl_entries(self, cancel=0, adv_adj=0):
 		"""
 		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
@@ -130,7 +175,9 @@ class CheckRunPaymentEntry(PaymentEntry):
 				else:
 					ref_doc = frappe.get_doc(d.reference_doctype, d.reference_name)
 					if d.reference_doctype == "Sales Taxes and Charges":
-						if self.party != ref_doc.party:
+						if ref_doc.parenttype != "Sales Invoice" or self.paid_to != ref_doc.account_head:
+							frappe.throw(_("Tax reference must belong to a Sales Invoice using the payment account."))
+						if self.party_type != ref_doc.party_type or self.party != ref_doc.party:
 							frappe.throw(
 								_("{0} {1} is not associated with {2} {3}").format(
 									_(d.reference_doctype), d.reference_name, _(self.party_type), self.party

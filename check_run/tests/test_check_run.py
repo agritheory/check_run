@@ -44,6 +44,19 @@ def cr():  # return draft check run
 	cr.set_default_payable_account()
 
 	crs = get_check_run_settings(cr)
+	if not crs.payment_discount_account:
+		# Some tests delete and recreate the settings between check runs.
+		account = frappe.db.exists(
+			"Account", {"company": cr.company, "account_name": "Payment Discounts Received"}
+		)
+		if not account:
+			discount = frappe.new_doc("Account")
+			discount.company = cr.company
+			discount.account_name = "Payment Discounts Received"
+			discount.parent_account = "4200 - Indirect Income - CFC"
+			account = discount.insert().name
+		crs.payment_discount_account = account
+		crs.save()
 	entries = get_entries(cr)
 	for row in entries.get("transactions"):
 		row["pay"] = False
@@ -147,13 +160,17 @@ def test_return_included_in_check_run_error(cr):
 	transactions = get_entries(cr).get("transactions")
 	assert transactions != _transactions
 	for row in transactions:
-		if row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0:
-			row["pay"] = True
+		row["pay"] = row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0
+	assert sum(row["amount"] for row in transactions if row["pay"]) < 0
 	cr.transactions = frappe.as_json(transactions)
 	cr.flags.in_test = True
 	cr.save()
 
-	with pytest.raises(frappe.exceptions.ValidationError, match=f"Difference Amount must be zero"):
+	# Newer v15 releases reject negative payments on save, before the submit check.
+	with pytest.raises(
+		frappe.exceptions.ValidationError,
+		match=r"^(Paid Amount must be greater than zero|Difference Amount must be zero)$",
+	):
 		cr.process_check_run()
 
 
