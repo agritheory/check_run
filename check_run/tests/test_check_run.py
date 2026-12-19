@@ -160,13 +160,17 @@ def test_return_included_in_check_run_error(cr):
 	transactions = get_entries(cr).get("transactions")
 	assert transactions != _transactions
 	for row in transactions:
-		if row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0:
-			row["pay"] = True
+		row["pay"] = row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0
+	assert sum(row["amount"] for row in transactions if row["pay"]) < 0
 	cr.transactions = frappe.as_json(transactions)
 	cr.flags.in_test = True
 	cr.save()
 
-	with pytest.raises(frappe.exceptions.ValidationError, match=f"Difference Amount must be zero"):
+	# Newer v15 releases reject negative payments on save, before the submit check.
+	with pytest.raises(
+		frappe.exceptions.ValidationError,
+		match=r"^(Paid Amount must be greater than zero|Difference Amount must be zero)$",
+	):
 		cr.process_check_run()
 
 
