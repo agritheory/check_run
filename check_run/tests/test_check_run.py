@@ -44,6 +44,19 @@ def cr():  # return draft check run
 	cr.set_default_payable_account()
 
 	crs = get_check_run_settings(cr)
+	if not crs.payment_discount_account:
+		# Some tests delete and recreate the settings between check runs.
+		account = frappe.db.exists(
+			"Account", {"company": cr.company, "account_name": "Payment Discounts Received"}
+		)
+		if not account:
+			discount = frappe.new_doc("Account")
+			discount.company = cr.company
+			discount.account_name = "Payment Discounts Received"
+			discount.parent_account = "4200 - Indirect Income - CFC"
+			account = discount.insert().name
+		crs.payment_discount_account = account
+		crs.save()
 	entries = get_entries(cr)
 	for row in entries.get("transactions"):
 		row["pay"] = False
