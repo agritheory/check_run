@@ -9,10 +9,10 @@ import frappe
 from erpnext.accounts.doctype.invoice_discounting.invoice_discounting import (
 	get_party_account_based_on_invoice_discounting,
 )
+from erpnext.accounts.doctype.payment_entry import payment_entry
 from erpnext.accounts.doctype.payment_entry.payment_entry import (
 	PaymentEntry,
 	add_regional_gl_entries,
-	get_outstanding_reference_documents,
 )
 from erpnext.accounts.general_ledger import (
 	check_freezing_date,
@@ -115,7 +115,7 @@ class CheckRunPaymentEntry(PaymentEntry):
 
 	def set_status(self):
 		"""
-		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
+		HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
 		METHOD: set_status
@@ -129,7 +129,8 @@ class CheckRunPaymentEntry(PaymentEntry):
 		else:
 			self.status = "Draft"
 
-		self.db_set("status", self.status, update_modified=True)
+		if not self.is_new():
+			self.db_set("status", self.status, update_modified=True)
 
 	# Bug Fix
 	def get_valid_reference_doctypes(self):
@@ -274,46 +275,54 @@ class CheckRunPaymentEntry(PaymentEntry):
 
 	def validate_allocated_amount_with_latest_data(self):
 		"""
-		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
+		HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
 		METHOD: validate_allocated_amount_with_latest_data
 		"""
-		if self.references:
-			unique_vouchers = {
-				(x.reference_doctype, x.reference_name)
-				for x in self.references
-				if x.reference_doctype != "Sales Taxes and Charges"
-			}
-			vouchers = [frappe._dict({"voucher_type": x[0], "voucher_no": x[1]}) for x in unique_vouchers]
-			latest_references = (
-				get_outstanding_reference_documents(
-					{
-						"posting_date": self.posting_date,
-						"company": self.company,
-						"party_type": self.party_type,
-						"payment_type": self.payment_type,
-						"party": self.party,
-						"party_account": self.paid_from if self.payment_type == "Receive" else self.paid_to,
-						"get_outstanding_invoices": True,
-						"get_orders_to_be_billed": True,
-						"vouchers": vouchers,
-					}
-				)
-				if vouchers
-				else []
-			)
+		unique_vouchers = {
+			(x.reference_doctype, x.reference_name)
+			for x in self.references or []
+			if x.reference_doctype != "Sales Taxes and Charges"
+		}
+		if not unique_vouchers:
+			return
 
-			# Group latest_references by (voucher_type, voucher_no)
-			latest_lookup = {}
-			for d in latest_references:
-				d = frappe._dict(d)
-				latest_lookup.setdefault((d.voucher_type, d.voucher_no), frappe._dict())[d.payment_term] = d
+		# Older v15 releases have a single lookup for both validation and the UI.
+		get_outstanding = getattr(
+			payment_entry,
+			"_get_outstanding_reference_documents",
+			payment_entry.get_outstanding_reference_documents,
+		)
+		latest_references = get_outstanding(
+			{
+				"posting_date": self.posting_date,
+				"company": self.company,
+				"party_type": self.party_type,
+				"payment_type": self.payment_type,
+				"party": self.party,
+				"party_account": self.paid_from if self.payment_type == "Receive" else self.paid_to,
+				"get_outstanding_invoices": True,
+				"get_orders_to_be_billed": True,
+				"vouchers": [
+					frappe._dict(voucher_type=doctype, voucher_no=name) for doctype, name in unique_vouchers
+				],
+				"book_advance_payments_in_separate_party_account": self.book_advance_payments_in_separate_party_account,
+			},
+			validate=True,
+		)
+		latest_lookup = {}
+		for d in latest_references:
+			d = frappe._dict(d)
+			latest_lookup.setdefault((d.voucher_type, d.voucher_no), frappe._dict())[d.payment_term] = d
 
+		allocated_amounts = {}
+		allocated_term_amounts = {}
 		for idx, d in enumerate(self.get("references"), start=1):
 			if d.reference_doctype == "Sales Taxes and Charges":
 				continue
-			latest = latest_lookup.get((d.reference_doctype, d.reference_name)) or frappe._dict()
+			key = (d.reference_doctype, d.reference_name)
+			latest = latest_lookup.get(key) or frappe._dict()
 
 			# If term based allocation is enabled, throw
 			if (
@@ -351,43 +360,37 @@ class CheckRunPaymentEntry(PaymentEntry):
 				"<b>Row #{1}</b> {0} / {2}: Allocated Amount of {3} cannot be greater than outstanding amount of {4}."
 			)
 
+			precision = d.precision("allocated_amount")
+			amount = flt(d.allocated_amount, precision)
+			allocated_amounts[key] = allocated_amounts.get(key, 0) + amount
+			total = flt(allocated_amounts[key], precision)
+			outstanding = flt(
+				latest.get("invoice_outstanding_amount", latest.outstanding_amount), precision
+			)
+			term_key = (*key, latest.payment_term)
+			allocated_term_amounts[term_key] = allocated_term_amounts.get(term_key, 0) + amount
+			term_total = flt(allocated_term_amounts[term_key], precision)
 			if (
 				d.payment_term
-				and (
-					(flt(d.allocated_amount)) > 0
-					and latest.payment_term_outstanding
-					and (flt(d.allocated_amount) > flt(latest.payment_term_outstanding))
-				)
+				and term_total > 0
+				and latest.payment_term_outstanding
+				and term_total > flt(latest.payment_term_outstanding, precision)
 				and self.term_based_allocation_enabled_for_reference(d.reference_doctype, d.reference_name)
 			):
 				frappe.throw(
 					_(
 						"Row #{0}: Allocated amount:{1} is greater than outstanding amount:{2} for Payment Term {3}"
-					).format(
-						d.idx, d.allocated_amount, latest.payment_term_outstanding, d.payment_term
-					)
+					).format(d.idx, term_total, latest.payment_term_outstanding, d.payment_term)
 				)
 
-			if (flt(d.allocated_amount)) > 0 and flt(d.allocated_amount) > flt(latest.outstanding_amount):
+			if (amount > 0 and total > outstanding) or (amount < 0 and total < outstanding):
 				frappe.throw(
 					fail_message.format(
 						self.party_name,
 						d.idx,
 						get_link_to_form(d.reference_doctype, d.reference_name),
-						d.allocated_amount,
-						d.outstanding_amount,
-					)
-				)
-
-			# Check for negative outstanding invoices as well
-			if flt(d.allocated_amount) < 0 and flt(d.allocated_amount) < flt(latest.outstanding_amount):
-				frappe.throw(
-					fail_message.format(
-						self.party_name,
-						d.idx,
-						get_link_to_form(d.reference_doctype, d.reference_name),
-						d.allocated_amount,
-						d.outstanding_amount,
+						total,
+						outstanding,
 					)
 				)
 
@@ -448,7 +451,7 @@ def make_reverse_gl_entries(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: 4436585aa07a82ab3704d8091fd99482854aa854
+	HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/general_ledger.py
 	METHOD: make_reverse_gl_entries
@@ -471,22 +474,25 @@ def make_reverse_gl_entries(
 		).run(as_dict=1)
 
 	if gl_entries:
+		# A void uses the check's void date for both ledgers, even with an immutable ledger.
+		posting_date = voided_date or posting_date
+		if immutable_ledger_enabled and not posting_date:
+			posting_date = getdate()
+
 		create_payment_ledger_entry(
 			gl_entries,
 			cancel=1,
 			adv_adj=adv_adj,
 			update_outstanding=update_outstanding,
 			partial_cancel=partial_cancel,
+			posting_date=posting_date,
 			voided_date=voided_date,  # CUSTOM CODE
 		)
 		validate_accounting_period(gl_entries)
-		check_freezing_date(gl_entries[0]["posting_date"], adv_adj)
 
 		is_opening = any(d.get("is_opening") == "Yes" for d in gl_entries)
-
-		# For reverse entries, use the posting_date parameter if provided and valid
-		# Otherwise fall back to original posting_date
-		validation_date = posting_date if posting_date else gl_entries[0]["posting_date"]
+		validation_date = posting_date or gl_entries[0]["posting_date"]
+		check_freezing_date(validation_date, adv_adj)
 		validate_against_pcv(is_opening, validation_date, gl_entries[0]["company"])
 
 		if partial_cancel:
@@ -524,9 +530,9 @@ def make_reverse_gl_entries(
 					set_as_cancel(gl_entries[0]["voucher_type"], gl_entries[0]["voucher_no"])
 				else:
 					GLEntry = frappe.qb.DocType("GL Entry")
-					frappe.qb.update(GLEntry).set(GLEntry.is_cancelled, 1).set(GLEntry.modified, "now()").set(
+					frappe.qb.update(GLEntry).set(GLEntry.is_cancelled, 1).set(GLEntry.modified, now()).set(
 						GLEntry.modified_by, frappe.session.user
-					).where(GLEntry.name.isin([]) & (GLEntry.is_cancelled == 0)).run()
+					).where(GLEntry.name.isin(gle_names) & (GLEntry.is_cancelled == 0)).run()
 
 		for entry in gl_entries:
 			new_gle = copy.deepcopy(entry)
@@ -551,10 +557,11 @@ def make_reverse_gl_entries(
 
 			if immutable_ledger_enabled:
 				new_gle["is_cancelled"] = 0
-				new_gle["posting_date"] = frappe.form_dict.get("posting_date") or getdate()
+			if posting_date:
+				new_gle["posting_date"] = posting_date
 
-			if new_gle["debit"] or new_gle["credit"]:
-				make_entry(new_gle, adv_adj, "Yes")
+			if any((debit, credit, debit_in_account_currency, credit_in_account_currency)):
+				make_entry(new_gle, adv_adj, "Yes", from_reversal=True)
 
 
 def tax_payable_gl_entries(gl_entries, company=None):
@@ -650,9 +657,10 @@ def create_payment_ledger_entry(
 	from_repost=0,
 	partial_cancel=False,
 	voided_date=None,  # CUSTOM CODE
+	posting_date=None,
 ):
 	"""
-	HASH: 8c7a313a38dfe38c9e35ca41e91389bcfaed2404
+	HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/utils.py
 	METHOD: create_payment_ledger_entry
@@ -674,7 +682,7 @@ def create_payment_ledger_entry(
 						ple.posting_date = voided_date
 				else:
 					ple.delinked = 0
-					ple.posting_date = frappe.form_dict.get("posting_date") or getdate()
+					ple.posting_date = voided_date or posting_date or getdate()
 
 			ple.flags.ignore_permissions = 1
 			ple.flags.adv_adj = adv_adj
