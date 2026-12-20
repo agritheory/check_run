@@ -657,14 +657,16 @@ def create_invoices(settings):
 			"qty": 1,
 		},
 	)
-	pi.on_hold = 1
-	pi.release_date = settings.day + datetime.timedelta(days=60)
-	pi.hold_comment = "Testing for on hold invoices"
+	pi.save()
+	pi.submit()
+	pi.reload()  # block_invoice checks the outstanding amount posted by the ledger.
 	pi.validate_release_date = types.MethodType(
 		validate_release_date, pi
 	)  # allow date to be backdated for testing
-	pi.save()
-	pi.submit()
+	pi.block_invoice(
+		hold_comment="Testing for on hold invoices",
+		release_date=settings.day + datetime.timedelta(days=60),
+	)
 
 	spi = frappe.get_value(
 		"Purchase Invoice",

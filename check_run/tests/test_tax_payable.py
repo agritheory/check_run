@@ -296,6 +296,37 @@ def test_tax_payable_gl():
 	assert gl1.party == "Massachusetts Department of Revenue"
 
 
+def test_tax_remittance_rejects_mixed_references_and_invalid_supplier():
+	pe = frappe.new_doc("Payment Entry")
+	pe.company = COMPANY
+	pe.bank_account = "Primary Checking - Local Bank"
+	pe.payment_type = "Pay"
+	pe.paid_to = TAX_PAYABLE_ACCOUNT
+	pe.party_type = "Supplier"
+	pe.party = MA_AUTHORITY
+	pe.setup_party_account_field()
+	pe.append(
+		"references",
+		{
+			"reference_doctype": "Sales Taxes and Charges",
+			"reference_name": "TAX-1",
+			"allocated_amount": 1,
+		},
+	)
+	pe.append(
+		"references",
+		{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1", "allocated_amount": 1},
+	)
+	with pytest.raises(frappe.ValidationError, match="different account types"):
+		pe.validate_party_details()
+
+	pe.references.pop()
+	pe.party = "Nonexistent Tax Authority"
+	with pytest.raises(frappe.ValidationError, match="does not exist"):
+		pe.validate_party_details()
+	assert pe.party_account == TAX_PAYABLE_ACCOUNT
+
+
 @pytest.mark.order(42)
 def test_tax_payable_check_run(tax_payable_cr):
 	"""
