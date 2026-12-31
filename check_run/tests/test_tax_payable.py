@@ -974,3 +974,68 @@ def test_cancel_sales_tax_remittance_payment_entry():
 		}
 	)[1]
 	assert any(r.get("sales_invoice") == si.name for r in outstanding_filter)
+
+
+@pytest.mark.order(54)
+def test_tax_remittance_cannot_also_pay_a_purchase_invoice():
+	"""
+	The liability account is a Tax account, so only tax rows may be paid from it. Adding an
+	AgriTheory consulting bill to the state's check falls back to ERPNext's Payable account check.
+	"""
+	si = make_taxed_si("Cafe 27 Cafeteria", MA_TAX_TEMPLATE, datetime.date(year, 10, 12), qty=10)
+	tax_row = next(row for row in si.taxes if row.party == MA_AUTHORITY)
+	pe = make_tax_remittance_payment_entry(
+		tax_row, datetime.date(year, 10, 26), "Test-Tax-Remit-Mixed-54"
+	)
+	pi_name = frappe.get_value("Purchase Invoice", {"supplier": "AgriTheory", "docstatus": 1})
+	pe.append(
+		"references",
+		{"reference_doctype": "Purchase Invoice", "reference_name": pi_name, "allocated_amount": 0.01},
+	)
+	with pytest.raises(frappe.ValidationError, match="different account types"):
+		pe.save()
+
+	assert not frappe.db.exists("GL Entry", {"voucher_no": pe.name})
+	assert frappe.db.get_value("Sales Taxes and Charges", tax_row.name, "outstanding_amount") == flt(
+		tax_row.tax_amount
+	)
+
+
+@pytest.mark.order(55)
+def test_tax_remittance_must_go_to_the_authority_owed():
+	"""Sales tax collected for Massachusetts cannot be remitted to Vermont."""
+	si = make_taxed_si("Cafe 27 Cafeteria", MA_TAX_TEMPLATE, datetime.date(year, 10, 13), qty=10)
+	tax_row = next(row for row in si.taxes if row.party == MA_AUTHORITY)
+	pe = make_tax_remittance_payment_entry(
+		tax_row, datetime.date(year, 10, 27), "Test-Tax-Remit-Vermont-55"
+	)
+	pe.party = pe.party_name = "Vermont Department of Taxes"
+	with pytest.raises(frappe.ValidationError, match="is not associated with"):
+		pe.save()
+
+	assert not frappe.db.exists("GL Entry", {"voucher_no": pe.name})
+	assert frappe.db.get_value("Sales Taxes and Charges", tax_row.name, "outstanding_amount") == flt(
+		tax_row.tax_amount
+	)
+
+
+@pytest.mark.order(56)
+def test_tax_remittance_requires_a_registered_authority():
+	"""
+	Skipping the account type check for remittances must not skip the check that the authority
+	exists, and must leave the liability account on the payment.
+	"""
+	si = make_taxed_si("Cafe 27 Cafeteria", MA_TAX_TEMPLATE, datetime.date(year, 10, 14), qty=10)
+	tax_row = next(row for row in si.taxes if row.party == MA_AUTHORITY)
+	pe = make_tax_remittance_payment_entry(
+		tax_row, datetime.date(year, 10, 28), "Test-Tax-Remit-Maine-56"
+	)
+	pe.party = "Maine Revenue Services"
+	with pytest.raises(frappe.ValidationError, match="does not exist"):
+		pe.validate_party_details()
+
+	assert pe.party_account == TAX_PAYABLE_ACCOUNT
+	assert not frappe.db.exists("GL Entry", {"voucher_no": pe.name})
+	assert frappe.db.get_value("Sales Taxes and Charges", tax_row.name, "outstanding_amount") == flt(
+		tax_row.tax_amount
+	)

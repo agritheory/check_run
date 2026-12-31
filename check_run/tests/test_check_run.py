@@ -500,12 +500,12 @@ def test_check_run_settings_create():
 	company = "Chelsea Fruit Co"
 	bank_account = "Primary Checking - Local Bank"
 	pay_to_account = "2110 - Accounts Payable - CFC"
-	crs_name = frappe.db.get_value(
+	crs_name, payment_discount_account = frappe.db.get_value(
 		"Check Run Settings",
 		{"bank_account": bank_account, "pay_to_account": pay_to_account},
+		["name", "payment_discount_account"],
 	)
-	if crs_name:
-		frappe.delete_doc("Check Run Settings", crs_name, force=True)
+	frappe.delete_doc("Check Run Settings", crs_name, force=True)
 
 	frappe.call(
 		"check_run.check_run.doctype.check_run_settings.check_run_settings.create",
@@ -513,16 +513,21 @@ def test_check_run_settings_create():
 		bank_account=bank_account,
 		pay_to_account=pay_to_account,
 	)
-	assert frappe.db.exists(
+	crs_name = frappe.db.exists(
 		"Check Run Settings", {"bank_account": bank_account, "pay_to_account": pay_to_account}
+	)
+	assert crs_name
+	frappe.db.set_value(
+		"Check Run Settings", crs_name, "payment_discount_account", payment_discount_account
 	)
 
 
 @pytest.mark.order(22)
 def test_get_check_run_settings_creates_when_missing(cr):
-	crs_name = frappe.db.get_value(
+	crs_name, payment_discount_account = frappe.db.get_value(
 		"Check Run Settings",
 		{"bank_account": cr.bank_account, "pay_to_account": cr.pay_to_account},
+		["name", "payment_discount_account"],
 	)
 	frappe.delete_doc("Check Run Settings", crs_name, force=True)
 
@@ -534,6 +539,8 @@ def test_get_check_run_settings_creates_when_missing(cr):
 		"Check Run Settings",
 		{"bank_account": cr.bank_account, "pay_to_account": cr.pay_to_account},
 	)
+	settings.payment_discount_account = payment_discount_account
+	settings.save()
 
 
 @pytest.mark.order(23)
