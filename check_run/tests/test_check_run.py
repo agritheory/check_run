@@ -147,13 +147,17 @@ def test_return_included_in_check_run_error(cr):
 	transactions = get_entries(cr).get("transactions")
 	assert transactions != _transactions
 	for row in transactions:
-		if row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0:
-			row["pay"] = True
+		row["pay"] = row.get("party") == "Cooperative Ag Finance" and row.get("amount") < 0
+	assert sum(row["amount"] for row in transactions if row["pay"]) < 0
 	cr.transactions = frappe.as_json(transactions)
 	cr.flags.in_test = True
 	cr.save()
 
-	with pytest.raises(frappe.exceptions.ValidationError, match=f"Difference Amount must be zero"):
+	# Newer v15 releases reject negative payments on save, before the submit check.
+	with pytest.raises(
+		frappe.exceptions.ValidationError,
+		match=r"^(Paid Amount must be greater than zero|Difference Amount must be zero)$",
+	):
 		cr.process_check_run()
 
 
@@ -483,12 +487,12 @@ def test_check_run_settings_create():
 	company = "Chelsea Fruit Co"
 	bank_account = "Primary Checking - Local Bank"
 	pay_to_account = "2110 - Accounts Payable - CFC"
-	crs_name = frappe.db.get_value(
+	crs_name, payment_discount_account = frappe.db.get_value(
 		"Check Run Settings",
 		{"bank_account": bank_account, "pay_to_account": pay_to_account},
+		["name", "payment_discount_account"],
 	)
-	if crs_name:
-		frappe.delete_doc("Check Run Settings", crs_name, force=True)
+	frappe.delete_doc("Check Run Settings", crs_name, force=True)
 
 	frappe.call(
 		"check_run.check_run.doctype.check_run_settings.check_run_settings.create",
@@ -496,16 +500,21 @@ def test_check_run_settings_create():
 		bank_account=bank_account,
 		pay_to_account=pay_to_account,
 	)
-	assert frappe.db.exists(
+	crs_name = frappe.db.exists(
 		"Check Run Settings", {"bank_account": bank_account, "pay_to_account": pay_to_account}
+	)
+	assert crs_name
+	frappe.db.set_value(
+		"Check Run Settings", crs_name, "payment_discount_account", payment_discount_account
 	)
 
 
 @pytest.mark.order(22)
 def test_get_check_run_settings_creates_when_missing(cr):
-	crs_name = frappe.db.get_value(
+	crs_name, payment_discount_account = frappe.db.get_value(
 		"Check Run Settings",
 		{"bank_account": cr.bank_account, "pay_to_account": cr.pay_to_account},
+		["name", "payment_discount_account"],
 	)
 	frappe.delete_doc("Check Run Settings", crs_name, force=True)
 
@@ -517,6 +526,8 @@ def test_get_check_run_settings_creates_when_missing(cr):
 		"Check Run Settings",
 		{"bank_account": cr.bank_account, "pay_to_account": cr.pay_to_account},
 	)
+	settings.payment_discount_account = payment_discount_account
+	settings.save()
 
 
 @pytest.mark.order(23)
