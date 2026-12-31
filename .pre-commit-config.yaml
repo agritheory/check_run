@@ -61,7 +61,7 @@ repos:
       - id: validate_patches
         args: ['--app', 'check_run']
       - id: track_overrides
-        args: ['--directory', '.', '--app', 'check_run', '--base-branch', 'version-15']
+        args: ['--directory', '.', '--app', 'check_run', '--base-branch', 'version-16']
       - id: check_code_duplication
         args: ['--max-clones', '60', '--max-percentage', '5.0']
       - id: semgrep_fmt

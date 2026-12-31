@@ -28,16 +28,17 @@ from erpnext.accounts.general_ledger import (
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import get_dimensions
 from erpnext.accounts import utils as accounts_utils
 from erpnext.accounts.utils import is_immutable_ledger_enabled
+from erpnext.controllers.budget_controller import BudgetValidation
 from frappe import _, safe_decode, scrub
 from frappe.core.doctype.file.utils import get_local_image
-from frappe.utils import comma_and, comma_or, flt, get_link_to_form, now
+from frappe.utils import cint, comma_and, comma_or, flt, get_link_to_form, now
 from frappe.utils.data import getdate
 
 
 class CheckRunPaymentEntry(PaymentEntry):
 	def make_gl_entries(self, cancel=0, adv_adj=0):
 		"""
-		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
 		METHOD: make_gl_entries
@@ -62,8 +63,15 @@ class CheckRunPaymentEntry(PaymentEntry):
 		self.add_tax_gl_entries(gl_entries)
 		add_regional_gl_entries(gl_entries, self)
 
-		gl_entries = process_gl_map(gl_entries)
-		make_gl_entries(gl_entries, cancel=cancel, adv_adj=adv_adj, voided_date=voided_date)
+		merge_entries = frappe.get_single_value("Accounts Settings", "merge_similar_account_heads")
+		gl_entries = process_gl_map(gl_entries, merge_entries=merge_entries)
+		make_gl_entries(
+			gl_entries,
+			cancel=cancel,
+			adv_adj=adv_adj,
+			merge_entries=merge_entries,
+			voided_date=voided_date,
+		)
 
 		if self.status == "Voided":
 			self.posting_date = original_posting_date
@@ -111,16 +119,49 @@ class CheckRunPaymentEntry(PaymentEntry):
 			return ("Journal Entry", "Expense Claim")  # Expense Claim
 
 	def validate_party_details(self):
-		# Tax remittance pays authorities into a Tax liability account, not Payable (v16 ERPNext).
-		if (
-			self.party_type == "Supplier"
+		"""
+		HASH: cd8b39d3787f17594137fa5a09a24ccd09989d6a
+		REPO: https://github.com/frappe/erpnext/
+		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
+		METHOD: validate_party_details
+		"""
+		if not self.is_tax_remittance():
+			return super().validate_party_details()
+
+		# Tax authorities are Suppliers, but the liability account is Tax, not Payable.
+		# Keep ERPNext's party checks and validate the account against each tax row below.
+		account = self.party_account
+		try:
+			self.party_account = None
+			super().validate_party_details()
+		finally:
+			self.party_account = account
+
+	def is_tax_remittance(self):
+		return bool(
+			self.payment_type == "Pay"
+			and self.party_type == "Supplier"
+			and self.party
 			and self.paid_to
+			and self.party_account == self.paid_to
+			and self.references
+			and all(
+				row.reference_doctype == "Sales Taxes and Charges"
+				and row.reference_name
+				and row.allocated_amount
+				for row in self.references
+			)
 			and frappe.get_cached_value("Account", self.paid_to, "account_type") == "Tax"
-		):
-			if self.party and not frappe.db.exists(self.party_type, self.party):
-				frappe.throw(_("{0} {1} does not exist").format(_(self.party_type), self.party))
-			return
-		super().validate_party_details()
+			and frappe.db.exists(
+				"Check Run Settings",
+				{
+					"company": self.company,
+					"bank_account": self.bank_account,
+					"pay_to_account": self.paid_to,
+					"include_tax_payable": 1,
+				},
+			)
+		)
 
 	def validate_reference_documents(self):
 		valid_reference_doctypes = self.get_valid_reference_doctypes()
@@ -144,7 +185,9 @@ class CheckRunPaymentEntry(PaymentEntry):
 				else:
 					ref_doc = frappe.get_doc(d.reference_doctype, d.reference_name)
 					if d.reference_doctype == "Sales Taxes and Charges":
-						if self.party != ref_doc.party:
+						if ref_doc.parenttype != "Sales Invoice" or self.paid_to != ref_doc.account_head:
+							frappe.throw(_("Tax reference must belong to a Sales Invoice using the payment account."))
+						if self.party_type != ref_doc.party_type or self.party != ref_doc.party:
 							frappe.throw(
 								_("{0} {1} is not associated with {2} {3}").format(
 									_(d.reference_doctype), d.reference_name, _(self.party_type), self.party
@@ -201,7 +244,7 @@ class CheckRunPaymentEntry(PaymentEntry):
 
 	def validate_allocated_amount(self):
 		"""
-		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
 		METHOD: validate_allocated_amount
@@ -216,7 +259,11 @@ class CheckRunPaymentEntry(PaymentEntry):
 				"{0} Row {1} / {2}: Allocated Amount of {3} cannot be greater than outstanding amount of {4}."
 			)
 			for d in self.get("references"):
-				if (flt(d.allocated_amount)) > 0 and flt(d.allocated_amount) > flt(d.outstanding_amount):
+				precision = d.precision("allocated_amount")
+				allocated_amount = flt(d.allocated_amount, precision)
+				outstanding_amount = flt(d.outstanding_amount, precision)
+
+				if allocated_amount > 0 and allocated_amount > outstanding_amount:
 					frappe.throw(
 						fail_message.format(
 							self.party_name,
@@ -228,7 +275,7 @@ class CheckRunPaymentEntry(PaymentEntry):
 					)
 
 				# Check for negative outstanding invoices as well
-				if flt(d.allocated_amount) < 0 and flt(d.allocated_amount) < flt(d.outstanding_amount):
+				if allocated_amount < 0 and allocated_amount < outstanding_amount:
 					frappe.throw(
 						fail_message.format(
 							self.party_name,
@@ -315,7 +362,9 @@ class CheckRunPaymentEntry(PaymentEntry):
 					).format(_(d.reference_doctype), d.reference_name)
 				)
 
-			fail_message = _("Row #{0}: Allocated Amount cannot be greater than outstanding amount.")
+			fail_message = _(
+				"<b>Row #{1}</b> {0} / {2}: Allocated Amount of {3} cannot be greater than outstanding amount of {4}."
+			)
 
 			precision = d.precision("allocated_amount")
 			allocated_amount = flt(d.allocated_amount, precision)
@@ -346,11 +395,18 @@ class CheckRunPaymentEntry(PaymentEntry):
 					)
 				)
 
-			if allocated_amount > 0 and total_allocated_amount > outstanding_amount:
-				frappe.throw(fail_message.format(d.idx))
-
-			if allocated_amount < 0 and total_allocated_amount < outstanding_amount:
-				frappe.throw(fail_message.format(d.idx))
+			if (allocated_amount > 0 and total_allocated_amount > outstanding_amount) or (
+				allocated_amount < 0 and total_allocated_amount < outstanding_amount
+			):
+				frappe.throw(
+					fail_message.format(
+						self.party_name,
+						d.idx,
+						get_link_to_form(d.reference_doctype, d.reference_name),
+						total_allocated_amount,
+						outstanding_amount,
+					)
+				)
 
 
 def make_gl_entries(
@@ -363,12 +419,19 @@ def make_gl_entries(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: a2b6e4a1c587ce2f7e017f39944899f76e3e2f7d
+	HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/general_ledger.py
 	METHOD: make_gl_entries
 	"""
 	if gl_map:
+		if (
+			not cancel
+			and not cint(frappe.get_single_value("Accounts Settings", "use_legacy_budget_controller"))
+			and gl_map[0].voucher_type != "Period Closing Voucher"
+		):
+			BudgetValidation(gl_map=gl_map).validate()
+
 		if not cancel:
 			make_acc_dimensions_offsetting_entry(gl_map)
 			validate_accounting_period(gl_map)
@@ -409,7 +472,7 @@ def make_reverse_gl_entries(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: 495a89717ffb543170ee50fedfc8e5eb2f16b22e
+	HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/general_ledger.py
 	METHOD: make_reverse_gl_entries

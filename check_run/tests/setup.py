@@ -352,6 +352,28 @@ def create_payment_terms_templates(settings):
 			)
 		doc.save()
 
+	if not frappe.db.exists("Payment Terms Template", "Half Now Half in 30 Days"):
+		doc = frappe.new_doc("Payment Terms Template")
+		doc.template_name = "Half Now Half in 30 Days"
+		doc.allocate_payment_based_on_payment_terms = 1
+		for term_name, credit_days in (("Half on Receipt", 0), ("Half in 30 Days", 30)):
+			pt = frappe.new_doc("Payment Term")
+			pt.payment_term_name = term_name
+			pt.due_date_based_on = "Day(s) after invoice date"
+			pt.invoice_portion = 50
+			pt.credit_days = credit_days
+			pt.save()
+			doc.append(
+				"terms",
+				{
+					"payment_term": pt.name,
+					"invoice_portion": pt.invoice_portion,
+					"due_date_based_on": pt.due_date_based_on,
+					"credit_days": pt.credit_days,
+				},
+			)
+		doc.save()
+
 	if not frappe.db.exists("Payment Terms Template", "Due After Month End"):
 		pt = frappe.new_doc("Payment Term")
 		pt.payment_term_name = "Due After Month End"

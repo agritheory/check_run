@@ -30,7 +30,7 @@ def is_tax_payable_account(company, account):
 class CheckRunSalesInvoice(SalesInvoice):
 	def validate(self):
 		"""
-		HASH: 72e03fda9c1ac5c893fc64ec6279850f079e46fa
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: validate
@@ -51,7 +51,7 @@ class CheckRunSalesInvoice(SalesInvoice):
 
 	def on_submit(self):
 		"""
-		HASH: 8aadbcb93693c58a2db8ed7c950e7e4e7c61a29b
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: on_submit
@@ -117,13 +117,13 @@ class CheckRunSalesInvoice(SalesInvoice):
 
 	def make_tax_gl_entries(self, gl_entries):
 		"""
-		HASH: 0e64acb0fa04042268805e11fa4f7b4a082708aa
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: make_tax_gl_entries
 		"""
 		enable_discount_accounting = cint(
-			frappe.db.get_single_value("Selling Settings", "enable_discount_accounting")
+			frappe.get_single_value("Selling Settings", "enable_discount_accounting")
 		)
 
 		accounting_dimensions = get_accounting_dimensions()
