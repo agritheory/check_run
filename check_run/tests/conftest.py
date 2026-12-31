@@ -56,5 +56,6 @@ def db_instance():
 	if not frappe.conf.host_name:
 		frappe.conf.host_name = f"http://127.0.0.1:{port}"
 	frappe.connect()
+	frappe.in_test = True
 	frappe.db.commit = MagicMock()
 	yield frappe.db

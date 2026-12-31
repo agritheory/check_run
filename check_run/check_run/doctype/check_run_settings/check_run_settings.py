@@ -58,11 +58,27 @@ class CheckRunSettings(Document):
 	pass
 
 
+def default_payment_discount_account(company: str) -> str | None:
+	account = frappe.db.get_value(
+		"Account",
+		{"account_name": "Administrative Expenses", "company": company, "is_group": 0},
+	)
+	if account:
+		return account
+	return frappe.db.get_value(
+		"Account",
+		{"company": company, "root_type": "Expense", "is_group": 0},
+		"name",
+		order_by="lft",
+	)
+
+
 @frappe.whitelist()
 def create(company: str, bank_account: str, pay_to_account: str) -> str:
 	crs = frappe.new_doc("Check Run Settings")
 	crs.company = company
 	crs.bank_account = bank_account
 	crs.pay_to_account = pay_to_account
+	crs.payment_discount_account = default_payment_discount_account(company)
 	crs.save()
 	return crs

@@ -33,7 +33,7 @@ def get_data(filters):
 			PurchaseInvoice.represents_company,
 			PurchaseInvoice.is_internal_supplier,
 		)
-		.orderby("modified", Order.desc)
+		.orderby(PurchaseInvoice.modified, order=Order.desc)
 	).run(as_dict=True)
 
 	for row in data:

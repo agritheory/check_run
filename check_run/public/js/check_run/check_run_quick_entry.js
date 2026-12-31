@@ -60,10 +60,12 @@ frappe.ui.form.CheckRunQuickEntryForm = class CheckRunQuickEntryForm extends fra
 		]
 	}
 	default_accounts() {
-		if (frappe.get_route() && frappe.get_route()[0] == 'Form') {
-			this.dialog.fields_dict['company'] = cur_frm.doc.company
-			this.dialog.fields_dict['pay_to_account'].set_value(cur_frm.doc.pay_to_account)
-			this.dialog.fields_dict['bank_account'].set_value(cur_frm.doc.bank_account)
+		const route = frappe.get_route()
+		if (route && route[0] == 'Form') {
+			const doc = frappe.get_doc(route[1], route[2])
+			this.dialog.fields_dict['company'] = doc.company
+			this.dialog.fields_dict['pay_to_account'].set_value(doc.pay_to_account)
+			this.dialog.fields_dict['bank_account'].set_value(doc.bank_account)
 		} else {
 			let company = this.dialog.fields_dict.company.get_value()
 			frappe.db.get_value('Company', company, 'default_payable_account').then(r => {

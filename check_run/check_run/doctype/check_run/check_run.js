@@ -58,8 +58,8 @@ frappe.ui.form.on('Check Run', {
 		set_queries(frm)
 		frappe.realtime.off('reload')
 		frappe.realtime.on('reload', () => {
-			if (cur_frm?.doctype === 'Check Run' && cur_frm.docname === frm.docname) {
-				cur_frm.reload_doc()
+			if (frm.doctype === 'Check Run') {
+				frm.reload_doc()
 			}
 		})
 		if (frm.is_new()) {
@@ -84,7 +84,7 @@ frappe.ui.form.on('Check Run', {
 			frm.doc.status = 'Submitting'
 			frm.page.set_indicator(__('Submitting'), 'orange')
 			frm.disable_form()
-			cur_frm.$check_run.$children[0].state.status = 'Submitting'
+			frm.$check_run.$children[0].state.status = 'Submitting'
 		} else if (frm.doc.status == 'Pending Approval') {
 			frm.page.set_indicator(__('Pending Approval'), 'grey')
 			frm.disable_form()

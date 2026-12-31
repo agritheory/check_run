@@ -249,9 +249,9 @@ onMounted(() => {
 })
 
 function showPreview(attachment) {
-	var file_url = typeof attachment == 'string' ? attachment : attachment[0].file_url
-	frappe.ui.addFilePreviewWrapper()
-	frappe.ui.pdfPreview(cur_frm, file_url)
+	const file_url = typeof attachment == 'string' ? attachment : attachment[0].file_url
+	const file_name = typeof attachment == 'string' ? file_url.split('/').pop() : attachment[0].file_name
+	frm.value.attachments.show_attachment_preview({ file_name }, file_url)
 }
 
 watch(selectAll, (val, oldVal) => {

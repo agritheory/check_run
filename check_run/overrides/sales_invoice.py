@@ -30,7 +30,7 @@ def is_tax_payable_account(company, account):
 class CheckRunSalesInvoice(SalesInvoice):
 	def validate(self):
 		"""
-		HASH: 0e64acb0fa04042268805e11fa4f7b4a082708aa
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: validate
@@ -51,16 +51,16 @@ class CheckRunSalesInvoice(SalesInvoice):
 
 	def on_submit(self):
 		"""
-		HASH: 0e64acb0fa04042268805e11fa4f7b4a082708aa
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: on_submit
 		"""
 		if self.is_return and self.return_against:
-			self._reduce_original_tax_outstanding()
+			self.reduce_original_tax_outstanding()
 		super().on_submit()
 
-	def _reduce_original_tax_outstanding(self):
+	def reduce_original_tax_outstanding(self):
 		for return_row in self.taxes:
 			if not (return_row.party and return_row.party_type):
 				continue
@@ -117,13 +117,13 @@ class CheckRunSalesInvoice(SalesInvoice):
 
 	def make_tax_gl_entries(self, gl_entries):
 		"""
-		HASH: 0e64acb0fa04042268805e11fa4f7b4a082708aa
+		HASH: 0ff50b0e620615441e7af81eafc6be14661f6bbf
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
 		METHOD: make_tax_gl_entries
 		"""
 		enable_discount_accounting = cint(
-			frappe.db.get_single_value("Selling Settings", "enable_discount_accounting")
+			frappe.get_single_value("Selling Settings", "enable_discount_accounting")
 		)
 
 		accounting_dimensions = get_accounting_dimensions()
