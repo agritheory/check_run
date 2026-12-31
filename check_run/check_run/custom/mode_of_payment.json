@@ -6,7 +6,6 @@
       "doc_type": "Mode of Payment",
       "doctype_or_field": "DocField",
       "field_name": "type",
-      "idx": 0,
       "module": "Check Run",
       "name": "Mode of Payment-type-options",
       "property": "options",

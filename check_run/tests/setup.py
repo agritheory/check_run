@@ -70,6 +70,7 @@ def create_test_data():
 	create_company_address(settings)
 	create_previous_fiscal_year(settings)
 	create_bank_and_bank_account(settings)
+	create_payment_discount_account(settings)
 	create_payment_terms_templates(settings)
 	create_suppliers(settings)
 	create_items(settings)
@@ -229,6 +230,35 @@ def create_tax_payable_check_run_settings(settings):
 	crs.save()
 
 
+def create_payment_discount_account(settings):
+	bank_account = "Primary Checking - Local Bank"
+	pay_to_account = "2110 - Accounts Payable - CFC"
+	account_name = frappe.db.get_value(
+		"Account", {"company": settings.company, "account_name": "Payment Discounts Received"}
+	)
+	if not account_name:
+		account = frappe.new_doc("Account")
+		account.account_name = "Payment Discounts Received"
+		account.company = settings.company
+		account.parent_account = "4200 - Indirect Income - CFC"
+		account.save()
+		account_name = account.name
+
+	crs_name = frappe.db.get_value(
+		"Check Run Settings",
+		{"bank_account": bank_account, "pay_to_account": pay_to_account},
+	)
+	if crs_name:
+		crs = frappe.get_doc("Check Run Settings", crs_name)
+	else:
+		crs = frappe.new_doc("Check Run Settings")
+		crs.company = settings.company
+		crs.bank_account = bank_account
+		crs.pay_to_account = pay_to_account
+	crs.payment_discount_account = account_name
+	crs.save()
+
+
 def create_sales_tax_payable_account():
 	company = frappe.defaults.get_defaults().get("company")
 	account_name = "2320 - Sales Tax Payable - CFC"
@@ -325,6 +355,28 @@ def create_payment_terms_templates(settings):
 					"invoice_portion": pt.invoice_portion,
 					"due_date_based_on": pt.due_date_based_on,
 					"credit_months": pt.credit_months,
+				},
+			)
+		doc.save()
+
+	if not frappe.db.exists("Payment Terms Template", "Half Now Half in 30 Days"):
+		doc = frappe.new_doc("Payment Terms Template")
+		doc.template_name = "Half Now Half in 30 Days"
+		doc.allocate_payment_based_on_payment_terms = 1
+		for term_name, credit_days in (("Half on Receipt", 0), ("Half in 30 Days", 30)):
+			pt = frappe.new_doc("Payment Term")
+			pt.payment_term_name = term_name
+			pt.due_date_based_on = "Day(s) after invoice date"
+			pt.invoice_portion = 50
+			pt.credit_days = credit_days
+			pt.save()
+			doc.append(
+				"terms",
+				{
+					"payment_term": pt.name,
+					"invoice_portion": pt.invoice_portion,
+					"due_date_based_on": pt.due_date_based_on,
+					"credit_days": pt.credit_days,
 				},
 			)
 		doc.save()
